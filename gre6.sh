@@ -17,6 +17,8 @@ BIN="/usr/local/bin/gre6"
 SYSTEMD_DIR="/etc/systemd/system"
 
 R=$'\e[31m'; G=$'\e[32m'; Y=$'\e[33m'; C=$'\e[36m'; N=$'\e[0m'
+B=$'\e[1m'; D=$'\e[2m'
+UI_W=50   # inner width of the menu box
 ok()   { echo -e "${G}[+]${N} $*"; }
 warn() { echo -e "${Y}[!]${N} $*"; }
 err()  { echo -e "${R}[-]${N} $*"; }
@@ -142,7 +144,9 @@ valid_v4() {
 }
 valid_name()  { [[ "$1" =~ ^[a-zA-Z][a-zA-Z0-9_-]{0,14}$ ]]; }
 valid_extra() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -le 50 ]; }
-valid_mtu()   { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1280 ] && [ "$1" -le 1476 ]; }
+MTU_MIN=1280   # IPv6 minimum link MTU
+MTU_MAX=1476   # 1500 - 24 bytes (20 outer IPv4 + 4 GRE)
+valid_mtu()   { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge "$MTU_MIN" ] && [ "$1" -le "$MTU_MAX" ]; }
 
 # 140.233.177.59 -> 2002:8ce9:b13b   (prefix; "::N" is appended by the caller)
 hex6() {
@@ -235,12 +239,17 @@ tunnel_down() {
   ip tunnel del "$NAME" 2>/dev/null
   iptables -D INPUT -p gre -s "$REMOTE4" -j ACCEPT 2>/dev/null
   ip6tables -D INPUT -i "$NAME" -j ACCEPT 2>/dev/null
+  local d
+  for d in -o -i; do
+    ip6tables -t mangle -D FORWARD "$d" "$NAME" -p tcp --tcp-flags SYN,RST SYN \
+      -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null
+  done
   return 0
 }
 
 tunnel_up() {
   load_conf "$1" || return 1
-  local i
+  local i d
   modprobe ip_gre 2>/dev/null || true
   if ip link show "$NAME" >/dev/null 2>&1; then
     ip link set "$NAME" down 2>/dev/null; ip tunnel del "$NAME" 2>/dev/null
@@ -249,7 +258,7 @@ tunnel_up() {
     err "Failed to create the GRE tunnel (is $LOCAL4 an address of this server? is ip_gre available?)."
     return 1
   fi
-  ip link set "$NAME" mtu "$MTU"
+  ip link set "$NAME" mtu "$MTU" || warn "Could not set MTU $MTU on $NAME."
   # IPv6 must not be disabled on this host
   if [ "$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null)" = "1" ]; then
     warn "IPv6 was disabled on this server; enabling it."
@@ -267,6 +276,13 @@ tunnel_up() {
     || iptables -I INPUT -p gre -s "$REMOTE4" -j ACCEPT 2>/dev/null
   ip6tables -C INPUT -i "$NAME" -j ACCEPT 2>/dev/null \
     || ip6tables -I INPUT -i "$NAME" -j ACCEPT 2>/dev/null
+  # clamp TCP MSS of forwarded traffic to the tunnel MTU (avoids stalls on big downloads)
+  for d in -o -i; do
+    ip6tables -t mangle -C FORWARD "$d" "$NAME" -p tcp --tcp-flags SYN,RST SYN \
+      -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null \
+      || ip6tables -t mangle -A FORWARD "$d" "$NAME" -p tcp --tcp-flags SYN,RST SYN \
+        -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null
+  done
   return 0
 }
 
@@ -281,6 +297,114 @@ tunnel_watch() {
 enable_service() { systemctl enable --now "gre6@$1.service" >/dev/null 2>&1; }
 enable_watch()   { systemctl enable --now "gre6-watch@$1.timer" >/dev/null 2>&1; }
 
+# ---------------------------------------------------------- MTU test
+# Finds the largest MTU that passes the path WITHOUT fragmentation / black-holing.
+#  Method 1 (preferred, works before the tunnel exists): ping the other server's
+#           public IPv4 with the DF bit set. tunnel MTU = path MTU - 24 (GRE overhead)
+#           => tunnel MTU = ICMP payload + 28 - 24 = payload + 4
+#  Method 2 (fallback when ICMP to the public IP is blocked): ping the peer's IPv6
+#           through the tunnel itself. tunnel MTU = payload + 8 (ICMPv6) + 40 (IPv6)
+#           = payload + 48. Limited by the MTU currently set on the other side.
+PROBE_MTU=""; PROBE_METHOD=""; BS_RESULT=""
+
+ping_rcv() { # family target size count interval [src] -> prints number of replies
+  local a=("-$1" -M do -s "$3" -c "$4" -i "$5" -W 1 -q)
+  [ -n "${6:-}" ] && a+=(-I "$6")
+  ping "${a[@]}" "$2" 2>/dev/null | awk '/packets transmitted/ {print $4+0}'
+}
+
+# largest ICMP payload in [lo,hi] that gets replies with DF set -> BS_RESULT ("" if even lo fails)
+bsearch_payload() { # family target lo hi src offset
+  local fam=$1 dst=$2 lo=$3 hi=$4 src=$5 off=$6 mid n best=""
+  BS_RESULT=""
+  probe_step() { # payload -> 0 if >=2 of 3 replies
+    local r; printf '    MTU %-5s ... ' "$(( $1 + off ))"
+    r=$(ping_rcv "$fam" "$dst" "$1" 3 0.3 "$src")
+    if [ "${r:-0}" -ge 2 ]; then echo -e "${G}ok${N}"; return 0; fi
+    echo -e "${R}fail${N}"; return 1
+  }
+  probe_step "$lo" || return 1
+  best=$lo
+  if probe_step "$hi"; then BS_RESULT=$hi; return 0; fi
+  lo=$((lo+1)); hi=$((hi-1))
+  while [ "$lo" -le "$hi" ]; do
+    mid=$(( (lo+hi)/2 ))
+    if probe_step "$mid"; then best=$mid; lo=$((mid+1)); else hi=$((mid-1)); fi
+  done
+  BS_RESULT=$best
+}
+
+probe_mtu() { # local4 remote4 [tunnel-name; load_conf must have been called for it]
+  local l4=$1 r4=$2 name=${3:-} fam dst src off restore="" mtu pay n
+  PROBE_MTU=""; PROBE_METHOD=""
+  if ping -4 -c3 -W2 -I "$l4" "$r4" >/dev/null 2>&1; then
+    PROBE_METHOD="underlay"; fam=4; dst=$r4; src=$l4; off=4
+    info "MTU test: DF-bit ping to $r4 (tunnel MTU = path MTU - 24 for GRE)"
+  elif [ -n "$name" ] && ip link show "$name" >/dev/null 2>&1 \
+       && ping -6 -c3 -W2 "$RIP6" >/dev/null 2>&1; then
+    PROBE_METHOD="tunnel"; fam=6; dst=$RIP6; src=""; off=48
+    warn "$r4 does not answer ping; testing through the tunnel instead."
+    warn "The result is limited by the MTU currently set on the other server."
+    restore=$(cat "/sys/class/net/$name/mtu" 2>/dev/null)
+    ip link set "$name" mtu "$MTU_MAX"
+  else
+    err "No way to test: $r4 does not answer ping and the tunnel is not working yet."
+    return 1
+  fi
+
+  bsearch_payload "$fam" "$dst" "$((MTU_MIN-off))" "$((MTU_MAX-off))" "$src" "$off"
+  if [ -z "$BS_RESULT" ]; then
+    [ -n "$restore" ] && ip link set "$name" mtu "$restore"
+    PROBE_MTU=$MTU_MIN
+    warn "Even MTU $MTU_MIN does not pass; using the minimum. The path may need fragmentation."
+    return 0
+  fi
+
+  # final check: 20 packets at the chosen size; step down by 8 until it is clean
+  mtu=$((BS_RESULT+off))
+  info "Verifying MTU $mtu with 20 packets..."
+  while [ "$mtu" -ge "$MTU_MIN" ]; do
+    pay=$((mtu-off))
+    n=$(ping_rcv "$fam" "$dst" "$pay" 20 0.2 "$src")
+    [ "${n:-0}" -ge 19 ] && break
+    warn "MTU $mtu got ${n:-0}/20 replies, trying $((mtu-8))"
+    mtu=$((mtu-8))
+  done
+  [ "$mtu" -lt "$MTU_MIN" ] && mtu=$MTU_MIN
+  [ -n "$restore" ] && ip link set "$name" mtu "$restore"
+  PROBE_MTU=$mtu
+  return 0
+}
+
+set_conf_mtu() { sed -i "s/^MTU=.*/MTU=\"$2\"/" "$CONF_DIR/$1.conf"; }
+
+apply_mtu() { # name mtu
+  valid_mtu "$2" || { err "Bad MTU: $2"; return 1; }
+  set_conf_mtu "$1" "$2"
+  ip link set "$1" mtu "$2" 2>/dev/null
+  ok "MTU of $1 is now $2 (saved, survives reboot)."
+  warn "Run the MTU test (option 9) on the other server too, so both sides match."
+}
+
+mtu_test() {
+  pick_tunnel || return
+  load_conf "$SEL" || return
+  echo; info "Tunnel $NAME | current MTU: $MTU"
+  probe_mtu "$LOCAL4" "$REMOTE4" "$NAME" || return
+  echo; ok "Best MTU: ${G}$PROBE_MTU${N}  (method: $PROBE_METHOD)"
+  if [ "$PROBE_MTU" = "$MTU" ]; then ok "Already using the best MTU."; return; fi
+  read -rp "Apply MTU $PROBE_MTU to tunnel $NAME now? [Y/n]: " y
+  [[ "$y" =~ ^[Nn]$ ]] || apply_mtu "$NAME" "$PROBE_MTU"
+}
+
+mtu_cli() { # gre6 mtu NAME [apply]   (non-interactive, e.g. for cron)
+  load_conf "$1" || return 1
+  probe_mtu "$LOCAL4" "$REMOTE4" "$NAME" || return 1
+  ok "Best MTU for $NAME: $PROBE_MTU (current: $MTU, method: $PROBE_METHOD)"
+  [ "${2:-}" = "apply" ] && [ "$PROBE_MTU" != "$MTU" ] && apply_mtu "$NAME" "$PROBE_MTU"
+  return 0
+}
+
 # ---------------------------------------------------------- menu actions
 ask() { # prompt default -> REPLY
   local d="${2:-}" a
@@ -294,7 +418,7 @@ show_addrs() { # after load_conf
 
 setup_iran() {
   echo; info "=== IRAN server setup ==="
-  local name ir4 kh4 extra mtu
+  local name ir4 kh4 extra mtu w
   ask "Tunnel name (letters/digits, max 15)" "gre6a"; name="$REPLY"
   valid_name "$name" || { err "Bad name."; return; }
   [ -f "$CONF_DIR/$name.conf" ] && { err "Tunnel $name already exists. Remove it first."; return; }
@@ -305,7 +429,14 @@ setup_iran() {
   [ "$ir4" != "$kh4" ] || { err "The two IPv4 addresses must differ."; return; }
   ask "Number of additional IPv6 addresses" "1"; extra="$REPLY"
   valid_extra "$extra" || { err "Enter a number from 0 to 50."; return; }
-  ask "MTU (1280-1476)" "1400"; mtu="$REPLY"
+  ask "MTU (${MTU_MIN}-${MTU_MAX}, or 'auto' to test the best one)" "auto"; mtu="$REPLY"
+  if [ "$mtu" = "auto" ]; then
+    if probe_mtu "$ir4" "$kh4"; then
+      mtu="$PROBE_MTU"; ok "Auto-selected MTU: $mtu"
+    else
+      mtu=1400; warn "Auto test not possible, using the default MTU $mtu (run option 9 later)."
+    fi
+  fi
   valid_mtu "$mtu" || { err "Bad MTU."; return; }
 
   make_conf iran "$name" "$ir4" "$kh4" "$extra" "$mtu"
@@ -329,7 +460,7 @@ setup_foreign() {
   if ! decode_code "$code"; then err "Invalid or corrupted hash code."; return; fi
   [ -f "$CONF_DIR/$DEC_NAME.conf" ] && { err "Tunnel $DEC_NAME already exists here. Remove it first."; return; }
   info "Tunnel: $DEC_NAME | Iran: $DEC_IR4 | Kharej: $DEC_KH4 | extra IPv6: $DEC_EXTRA | MTU: $DEC_MTU"
-  local mine; mine="$(detect_v4)"
+  local mine w y; mine="$(detect_v4)"
   if [ -n "$mine" ] && [ "$mine" != "$DEC_KH4" ]; then
     warn "This server's IPv4 ($mine) differs from the Kharej IPv4 in the code ($DEC_KH4)."
     read -rp "Continue anyway? [y/N]: " y; [[ "$y" =~ ^[Yy]$ ]] || return
@@ -346,6 +477,7 @@ setup_foreign() {
   echo; info "Ping $RIP6 ..."
   if ping -6 -c3 -W2 "$RIP6"; then ok "Tunnel is working."
   else warn "No reply yet. Make sure the Iran side is up and GRE (protocol 47) is allowed by both firewalls."; fi
+  info "Tip: option 9 tests this link and applies the best MTU."
 }
 
 show_code() {
@@ -395,22 +527,205 @@ remove_tunnel() {
   ok "Tunnel $SEL removed."
 }
 
-menu() {
+# ---------------------------------------------------------- tunnel management
+tunnel_state() { # name -> up|down
+  if ip link show "$1" 2>/dev/null | grep -q '[<,]UP[,>]'; then echo up; else echo down; fi
+}
+
+ensure_units() { [ -f "$SYSTEMD_DIR/gre6@.service" ] || write_units; }
+
+list_tunnels_status() {
+  local t found=0
+  echo
+  printf '  %-12s %-8s %-6s %-6s %-9s %-7s %s\n' NAME ROLE STATE MTU BOOT WATCH PEER
+  for t in $(list_tunnels); do
+    found=1
+    (
+      load_conf "$t" >/dev/null 2>&1 || exit 0
+      st=$(tunnel_state "$NAME")
+      mtu=$(cat "/sys/class/net/$NAME/mtu" 2>/dev/null || echo "-")
+      boot=$(systemctl is-enabled "gre6@$NAME.service" 2>/dev/null); boot=${boot%%$'\n'*}
+      wd=$(systemctl is-active "gre6-watch@$NAME.timer" 2>/dev/null); wd=${wd%%$'\n'*}
+      [ -n "$boot" ] || boot="no"; [ -n "$wd" ] || wd="no"
+      if [ "$st" = "up" ] && ping -6 -c1 -W1 "$RIP6" >/dev/null 2>&1; then peer="${G}reply${N}"; else peer="${R}no reply${N}"; fi
+      printf '  %-12s %-8s %-6s %-6s %-9s %-7s %b\n' "$NAME" "$ROLE" "$st" "$mtu" "$boot" "$wd" "$peer"
+    )
+  done
+  [ "$found" -eq 1 ] || warn "No tunnel configured yet."
+}
+
+start_tunnel() {
+  pick_tunnel || return
+  ensure_units
+  systemctl start "gre6@$SEL.service" && ok "Tunnel $SEL started."
+  systemctl is-enabled "gre6-watch@$SEL.timer" >/dev/null 2>&1 && systemctl start "gre6-watch@$SEL.timer"
+}
+
+stop_tunnel() {
+  pick_tunnel || return
+  ensure_units
+  # stop the watchdog first, otherwise it would bring the tunnel back within a minute
+  systemctl stop "gre6-watch@$SEL.timer" >/dev/null 2>&1
+  systemctl stop "gre6@$SEL.service" && ok "Tunnel $SEL stopped (config kept; use Start to bring it back)."
+}
+
+toggle_boot() {
+  pick_tunnel || return
+  ensure_units
+  if systemctl is-enabled "gre6@$SEL.service" >/dev/null 2>&1; then
+    systemctl disable "gre6@$SEL.service" >/dev/null 2>&1 && ok "$SEL will NOT start on boot."
+  else
+    systemctl enable "gre6@$SEL.service" >/dev/null 2>&1 && ok "$SEL will start on boot."
+  fi
+}
+
+set_mtu_manual() {
+  pick_tunnel || return
+  load_conf "$SEL" || return
+  ask "New MTU (${MTU_MIN}-${MTU_MAX})" "$MTU"
+  valid_mtu "$REPLY" || { err "Bad MTU."; return; }
+  apply_mtu "$SEL" "$REPLY"
+}
+
+set_extra() {
+  pick_tunnel || return
+  load_conf "$SEL" || return
+  local old=$EXTRA
+  ask "Number of additional IPv6 addresses (0-50)" "$old"
+  valid_extra "$REPLY" || { err "Enter a number from 0 to 50."; return; }
+  [ "$REPLY" = "$old" ] && { info "No change."; return; }
+  sed -i "s/^EXTRA=.*/EXTRA=\"$REPLY\"/" "$CONF_DIR/$SEL.conf"
+  info "Re-creating the tunnel (a short interruption)..."
+  tunnel_up "$SEL" || return
+  load_conf "$SEL"; ok "Extra IPv6 addresses: $EXTRA"; show_addrs
+}
+
+show_logs() {
+  pick_tunnel || return
+  echo; journalctl -u "gre6@$SEL.service" -u "gre6-watch@$SEL.service" -n 40 --no-pager 2>/dev/null \
+    || warn "journalctl is not available."
+}
+
+uninstall_all() {
+  local t y
+  warn "This removes ALL tunnels, their services, configs and the gre6 command."
+  read -rp "Type 'yes' to continue: " y
+  [ "$y" = "yes" ] || { info "Cancelled."; return; }
+  for t in $(list_tunnels); do
+    systemctl disable --now "gre6-watch@$t.timer" >/dev/null 2>&1
+    systemctl disable --now "gre6@$t.service" >/dev/null 2>&1
+    tunnel_down "$t"
+    rm -f "$CONF_DIR/$t.conf"
+  done
+  rm -f "$SYSTEMD_DIR/gre6@.service" "$SYSTEMD_DIR/gre6-watch@.service" "$SYSTEMD_DIR/gre6-watch@.timer"
+  systemctl daemon-reload
+  rmdir "$CONF_DIR" 2>/dev/null
+  rm -f "$BIN"
+  ok "Everything removed."
+  exit 0
+}
+
+# ---------------------------------------------------------- menu look & feel
+ui_rep() { local i o=""; for ((i=0; i<$2; i++)); do o+="$1"; done; printf '%s' "$o"; }
+
+ui_banner() { # title subtitle
+  local t=$1 s=${2:-} l r
+  printf '%s╔%s╗%s\n' "$C" "$(ui_rep '═' "$UI_W")" "$N"
+  l=$(( (UI_W-${#t})/2 )); r=$(( UI_W-${#t}-l ))
+  printf '%s║%s%s%s%s%s%s║%s\n' "$C" "$B" "$(ui_rep ' ' "$l")" "$t" "$(ui_rep ' ' "$r")" "$N" "$C" "$N"
+  if [ -n "$s" ]; then
+    l=$(( (UI_W-${#s})/2 )); r=$(( UI_W-${#s}-l ))
+    printf '%s║%s%s%s%s%s║%s\n' "$C" "$D" "$(ui_rep ' ' "$l")" "$s" "$(ui_rep ' ' "$r")$N$C" "$N"
+  fi
+  printf '%s╚%s╝%s\n' "$C" "$(ui_rep '═' "$UI_W")" "$N"
+}
+
+ui_section() { printf '\n  %s── %s %s%s\n' "$Y" "$1" "$(ui_rep '─' $((UI_W-5-${#1})))" "$N"; }
+
+ui_item() { # key text [hint]
+  if [ -n "${3:-}" ]; then
+    printf '   %s%3s%s  %-25s %s%s%s\n' "$G" "$1" "$N" "$2" "$D" "$3" "$N"
+  else
+    printf '   %s%3s%s  %s\n' "$G" "$1" "$N" "$2"
+  fi
+}
+
+ui_summary() {
+  local t n=0 up=0
+  for t in $(list_tunnels); do
+    n=$((n+1)); [ "$(tunnel_state "$t")" = up ] && up=$((up+1))
+  done
+  if [ "$n" -eq 0 ]; then
+    printf '  %sTunnels:%s none configured yet\n' "$B" "$N"
+  else
+    printf '  %sTunnels:%s %s configured, %s%s up%s' "$B" "$N" "$n" "$G" "$up" "$N"
+    [ "$up" -lt "$n" ] && printf ', %s%s down%s' "$R" "$((n-up))" "$N"
+    printf '\n'
+  fi
+}
+
+ui_prompt() { printf '\n  %sSelect%s %s>%s ' "$B" "$N" "$C" "$N"; read -r o; }
+ui_pause()  { echo; read -rp "  Press Enter to continue..." _; }
+ui_clear()  { [ -t 1 ] && clear; return 0; }
+
+manage_menu() {
+  local o
   while true; do
-    echo
-    echo -e "${C}==========================================${N}"
-    echo -e "${C}   GRE6 Tunnel Manager (GRE/IPv4 + IPv6)${N}"
-    echo -e "${C}==========================================${N}"
-    echo "  1) Setup IRAN server    (creates hash code)"
-    echo "  2) Setup KHAREJ server  (paste hash code)"
-    echo "  3) Show hash code of a tunnel"
-    echo "  4) Status / ping test"
-    echo "  5) Ping keepalive / auto-restart"
-    echo "  6) Restart tunnel"
-    echo "  7) Remove tunnel"
-    echo "  8) Reinstall prerequisites"
-    echo "  0) Exit"
-    read -rp "Select: " o
+    ui_clear
+    ui_banner "MANAGE TUNNELS" "status and control of every tunnel"
+    list_tunnels_status
+    ui_section "Control"
+    ui_item 1 "Start tunnel"
+    ui_item 2 "Stop tunnel"        "(watchdog is paused too)"
+    ui_item 3 "Restart tunnel"
+    ui_item 4 "Start on boot"      "(enable / disable)"
+    ui_section "Settings"
+    ui_item 5 "Set MTU manually"
+    ui_item 6 "Extra IPv6 addresses" "(change count)"
+    ui_item 7 "View logs"
+    ui_section "Danger zone"
+    ui_item 8 "Remove a tunnel"
+    ui_item 9 "Uninstall everything"
+    echo; ui_item 0 "Back"
+    ui_prompt
+    case "$o" in
+      1) start_tunnel ;;
+      2) stop_tunnel ;;
+      3) restart_tunnel ;;
+      4) toggle_boot ;;
+      5) set_mtu_manual ;;
+      6) set_extra ;;
+      7) show_logs ;;
+      8) remove_tunnel ;;
+      9) uninstall_all ;;
+      0) return ;;
+      *) err "Invalid option." ;;
+    esac
+    ui_pause
+  done
+}
+
+menu() {
+  local o
+  while true; do
+    ui_clear
+    ui_banner "GRE6 TUNNEL MANAGER" "GRE over IPv4  |  IPv6 inside the tunnel"
+    ui_summary
+    ui_section "Setup"
+    ui_item 1 "Setup IRAN server"    "(creates a hash code)"
+    ui_item 2 "Setup KHAREJ server"  "(paste the hash code)"
+    ui_item 3 "Show hash code"
+    ui_section "Operate"
+    ui_item 4 "Status / ping test"
+    ui_item 5 "Ping keepalive"       "(auto-restart)"
+    ui_item 6 "Restart tunnel"
+    ui_item 7 "Remove tunnel"
+    ui_section "Tools"
+    ui_item 8  "Reinstall prerequisites"
+    ui_item 9  "MTU test"            "(find & apply the best MTU)"
+    ui_item 10 "Manage tunnels"      "(list, start, stop, boot, logs)"
+    echo; ui_item 0 "Exit"
+    ui_prompt
     case "$o" in
       1) setup_iran ;;
       2) setup_foreign ;;
@@ -420,9 +735,12 @@ menu() {
       6) restart_tunnel ;;
       7) remove_tunnel ;;
       8) install_deps force ;;
-      0) exit 0 ;;
+      9) mtu_test ;;
+      10) manage_menu; continue ;;
+      0) echo; exit 0 ;;
       *) err "Invalid option." ;;
     esac
+    ui_pause
   done
 }
 
@@ -435,5 +753,8 @@ case "${1:-}" in
   up)    tunnel_up "${2:?name}" ;;
   down)  tunnel_down "${2:?name}" ;;
   watch) tunnel_watch "${2:?name}" ;;
+  mtu)   mtu_cli "${2:?name}" "${3:-}" ;;
+  list)  list_tunnels_status ;;
+  manage) manage_menu ;;
   *)     install_deps; menu ;;
 esac
