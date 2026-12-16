@@ -10,6 +10,7 @@
 set -u
 
 APP="gre6"
+VERSION="2.0.0"
 # Raw URL of this script on GitHub (used when started via a link)
 SCRIPT_URL="https://raw.githubusercontent.com/imahdavii/gre6-tunnel/main/gre6.sh"
 CONF_DIR="${GRE6_CONF_DIR:-/etc/gre6tunnel}"
@@ -703,6 +704,27 @@ ui_summary() {
   fi
 }
 
+ui_kv() { printf '  %s%-9s%s %s\n' "$B" "$1" "$N" "$2"; }
+
+ui_server_info() {
+  local os cpu cores mem up ip gre
+  os=$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-$(uname -s)}")
+  cpu=$(awk -F: '/model name/ {gsub(/^ +/,"",$2); print $2; exit}' /proc/cpuinfo 2>/dev/null)
+  cores=$(nproc 2>/dev/null || echo "?")
+  mem=$(awk '/MemTotal/ {t=$2} /MemAvailable/ {a=$2} END {if (t) printf "%d / %d MB used", (t-a)/1024, t/1024}' /proc/meminfo 2>/dev/null)
+  up=$(uptime -p 2>/dev/null | sed 's/^up //')
+  ip=$(detect_v4)
+  if lsmod 2>/dev/null | grep -q '^ip_gre'; then gre="${G}loaded${N}"; else gre="${Y}not loaded${N}"; fi
+  ui_section "Server"
+  ui_kv "Host"    "$(hostname 2>/dev/null) (${ip:-no IPv4})"
+  ui_kv "OS"      "$os"
+  ui_kv "Kernel"  "$(uname -r)"
+  ui_kv "CPU"     "${cpu:0:34} x$cores"
+  ui_kv "RAM"     "${mem:-n/a}"
+  ui_kv "Uptime"  "${up:-n/a}"
+  ui_kv "GRE mod" "$gre"
+}
+
 ui_prompt() { printf '\n  %sSelect%s %s>%s ' "$B" "$N" "$C" "$N"; read -r o; }
 ui_pause()  { echo; read -rp "  Press Enter to continue..." _; }
 ui_clear()  { [ -t 1 ] && clear; return 0; }
@@ -711,7 +733,7 @@ manage_menu() {
   local o
   while true; do
     ui_clear
-    ui_banner "MANAGE TUNNELS" "status and control of every tunnel"
+    ui_banner "MANAGE TUNNELS  v$VERSION" "status and control of every tunnel"
     list_tunnels_status
     ui_section "Control"
     ui_item 1 "Start tunnel"
@@ -748,8 +770,9 @@ menu() {
   local o
   while true; do
     ui_clear
-    ui_banner "GRE6 TUNNEL MANAGER" "GRE over IPv4  |  IPv6 inside the tunnel"
+    ui_banner "GRE6 TUNNEL MANAGER  v$VERSION" "GRE over IPv4  |  IPv6 inside the tunnel"
     ui_summary
+    ui_server_info
     ui_section "Setup"
     ui_item 1 "Setup IRAN server"    "(creates a hash code)"
     ui_item 2 "Setup KHAREJ server"  "(paste the hash code)"
@@ -794,6 +817,7 @@ case "${1:-}" in
   watch) tunnel_watch "${2:?name}" ;;
   mtu)   mtu_cli "${2:?name}" "${3:-}" ;;
   list)  list_tunnels_status ;;
+  version|-v|--version) echo "gre6 $VERSION" ;;
   manage) manage_menu ;;
   *)     install_deps; menu ;;
 esac

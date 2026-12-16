@@ -1,5 +1,5 @@
 diff --git a/README.md b/README.md
-index 628e049..6ead615 100644
+index 628e049..f242ca1 100644
 --- a/README.md
 +++ b/README.md
 @@ -17,6 +17,8 @@
@@ -32,7 +32,7 @@ index 628e049..6ead615 100644
 +| 9 | تست MTU و اعمال بهترین مقدار |
 +| 10 | مدیریت تانل‌ها (زیرمنو) |
 +
-+منو بخش‌بندی شده (Setup / Operate / Tools) و بالای آن تعداد تانل‌های ساخته‌شده و فعال نمایش داده می‌شود. بعد از هر عملیات با Enter به منو برمی‌گردید تا خروجی‌ها از صفحه پاک نشوند.
++منو بخش‌بندی شده (Setup / Operate / Tools) است. بالای آن **ورژن اسکریپت**، تعداد تانل‌های ساخته‌شده و فعال، و **مشخصات سرور** (نام و IPv4، سیستم‌عامل، کرنل، CPU، RAM، آپتایم و وضعیت ماژول GRE) نمایش داده می‌شود. ورژن را با `gre6 version` هم می‌توانید ببینید. بعد از هر عملیات با Enter به منو برمی‌گردید تا خروجی‌ها از صفحه پاک نشوند.
 +
 +---
 +
@@ -87,10 +87,18 @@ index 628e049..6ead615 100644
  
  ---
 diff --git a/gre6.sh b/gre6.sh
-index 76f244c..a4c3651 100644
+index 76f244c..7f8a564 100644
 --- a/gre6.sh
 +++ b/gre6.sh
-@@ -17,6 +17,8 @@ BIN="/usr/local/bin/gre6"
+@@ -10,6 +10,7 @@
+ set -u
+ 
+ APP="gre6"
++VERSION="2.0.0"
+ # Raw URL of this script on GitHub (used when started via a link)
+ SCRIPT_URL="https://raw.githubusercontent.com/imahdavii/gre6-tunnel/main/gre6.sh"
+ CONF_DIR="${GRE6_CONF_DIR:-/etc/gre6tunnel}"
+@@ -17,6 +18,8 @@ BIN="/usr/local/bin/gre6"
  SYSTEMD_DIR="/etc/systemd/system"
  
  R=$'\e[31m'; G=$'\e[32m'; Y=$'\e[33m'; C=$'\e[36m'; N=$'\e[0m'
@@ -99,7 +107,7 @@ index 76f244c..a4c3651 100644
  ok()   { echo -e "${G}[+]${N} $*"; }
  warn() { echo -e "${Y}[!]${N} $*"; }
  err()  { echo -e "${R}[-]${N} $*"; }
-@@ -142,7 +144,10 @@ valid_v4() {
+@@ -142,7 +145,10 @@ valid_v4() {
  }
  valid_name()  { [[ "$1" =~ ^[a-zA-Z][a-zA-Z0-9_-]{0,14}$ ]]; }
  valid_extra() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -le 50 ]; }
@@ -111,7 +119,7 @@ index 76f244c..a4c3651 100644
  
  # 140.233.177.59 -> 2002:8ce9:b13b   (prefix; "::N" is appended by the caller)
  hex6() {
-@@ -235,12 +240,17 @@ tunnel_down() {
+@@ -235,12 +241,17 @@ tunnel_down() {
    ip tunnel del "$NAME" 2>/dev/null
    iptables -D INPUT -p gre -s "$REMOTE4" -j ACCEPT 2>/dev/null
    ip6tables -D INPUT -i "$NAME" -j ACCEPT 2>/dev/null
@@ -130,7 +138,7 @@ index 76f244c..a4c3651 100644
    modprobe ip_gre 2>/dev/null || true
    if ip link show "$NAME" >/dev/null 2>&1; then
      ip link set "$NAME" down 2>/dev/null; ip tunnel del "$NAME" 2>/dev/null
-@@ -249,7 +259,7 @@ tunnel_up() {
+@@ -249,7 +260,7 @@ tunnel_up() {
      err "Failed to create the GRE tunnel (is $LOCAL4 an address of this server? is ip_gre available?)."
      return 1
    fi
@@ -139,7 +147,7 @@ index 76f244c..a4c3651 100644
    # IPv6 must not be disabled on this host
    if [ "$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null)" = "1" ]; then
      warn "IPv6 was disabled on this server; enabling it."
-@@ -267,6 +277,13 @@ tunnel_up() {
+@@ -267,6 +278,13 @@ tunnel_up() {
      || iptables -I INPUT -p gre -s "$REMOTE4" -j ACCEPT 2>/dev/null
    ip6tables -C INPUT -i "$NAME" -j ACCEPT 2>/dev/null \
      || ip6tables -I INPUT -i "$NAME" -j ACCEPT 2>/dev/null
@@ -153,7 +161,7 @@ index 76f244c..a4c3651 100644
    return 0
  }
  
-@@ -281,7 +298,148 @@ tunnel_watch() {
+@@ -281,7 +299,148 @@ tunnel_watch() {
  enable_service() { systemctl enable --now "gre6@$1.service" >/dev/null 2>&1; }
  enable_watch()   { systemctl enable --now "gre6-watch@$1.timer" >/dev/null 2>&1; }
  
@@ -302,7 +310,7 @@ index 76f244c..a4c3651 100644
  ask() { # prompt default -> REPLY
    local d="${2:-}" a
    if [ -n "$d" ]; then read -rp "$1 [$d]: " a; REPLY="${a:-$d}"; else read -rp "$1: " a; REPLY="$a"; fi
-@@ -294,8 +452,8 @@ show_addrs() { # after load_conf
+@@ -294,8 +453,8 @@ show_addrs() { # after load_conf
  
  setup_iran() {
    echo; info "=== IRAN server setup ==="
@@ -313,7 +321,7 @@ index 76f244c..a4c3651 100644
    valid_name "$name" || { err "Bad name."; return; }
    [ -f "$CONF_DIR/$name.conf" ] && { err "Tunnel $name already exists. Remove it first."; return; }
    ask "IRAN IPv4 address (this server)" "$(detect_v4)"; ir4="$REPLY"
-@@ -305,7 +463,16 @@ setup_iran() {
+@@ -305,7 +464,16 @@ setup_iran() {
    [ "$ir4" != "$kh4" ] || { err "The two IPv4 addresses must differ."; return; }
    ask "Number of additional IPv6 addresses" "1"; extra="$REPLY"
    valid_extra "$extra" || { err "Enter a number from 0 to 50."; return; }
@@ -331,7 +339,7 @@ index 76f244c..a4c3651 100644
    valid_mtu "$mtu" || { err "Bad MTU."; return; }
  
    make_conf iran "$name" "$ir4" "$kh4" "$extra" "$mtu"
-@@ -329,7 +496,7 @@ setup_foreign() {
+@@ -329,7 +497,7 @@ setup_foreign() {
    if ! decode_code "$code"; then err "Invalid or corrupted hash code."; return; fi
    [ -f "$CONF_DIR/$DEC_NAME.conf" ] && { err "Tunnel $DEC_NAME already exists here. Remove it first."; return; }
    info "Tunnel: $DEC_NAME | Iran: $DEC_IR4 | Kharej: $DEC_KH4 | extra IPv6: $DEC_EXTRA | MTU: $DEC_MTU"
@@ -340,7 +348,7 @@ index 76f244c..a4c3651 100644
    if [ -n "$mine" ] && [ "$mine" != "$DEC_KH4" ]; then
      warn "This server's IPv4 ($mine) differs from the Kharej IPv4 in the code ($DEC_KH4)."
      read -rp "Continue anyway? [y/N]: " y; [[ "$y" =~ ^[Yy]$ ]] || return
-@@ -346,6 +513,10 @@ setup_foreign() {
+@@ -346,6 +514,10 @@ setup_foreign() {
    echo; info "Ping $RIP6 ..."
    if ping -6 -c3 -W2 "$RIP6"; then ok "Tunnel is working."
    else warn "No reply yet. Make sure the Iran side is up and GRE (protocol 47) is allowed by both firewalls."; fi
@@ -351,7 +359,7 @@ index 76f244c..a4c3651 100644
  }
  
  show_code() {
-@@ -395,22 +566,205 @@ remove_tunnel() {
+@@ -395,22 +567,227 @@ remove_tunnel() {
    ok "Tunnel $SEL removed."
  }
  
@@ -492,6 +500,27 @@ index 76f244c..a4c3651 100644
 +  fi
 +}
 +
++ui_kv() { printf '  %s%-9s%s %s\n' "$B" "$1" "$N" "$2"; }
++
++ui_server_info() {
++  local os cpu cores mem up ip gre
++  os=$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-$(uname -s)}")
++  cpu=$(awk -F: '/model name/ {gsub(/^ +/,"",$2); print $2; exit}' /proc/cpuinfo 2>/dev/null)
++  cores=$(nproc 2>/dev/null || echo "?")
++  mem=$(awk '/MemTotal/ {t=$2} /MemAvailable/ {a=$2} END {if (t) printf "%d / %d MB used", (t-a)/1024, t/1024}' /proc/meminfo 2>/dev/null)
++  up=$(uptime -p 2>/dev/null | sed 's/^up //')
++  ip=$(detect_v4)
++  if lsmod 2>/dev/null | grep -q '^ip_gre'; then gre="${G}loaded${N}"; else gre="${Y}not loaded${N}"; fi
++  ui_section "Server"
++  ui_kv "Host"    "$(hostname 2>/dev/null) (${ip:-no IPv4})"
++  ui_kv "OS"      "$os"
++  ui_kv "Kernel"  "$(uname -r)"
++  ui_kv "CPU"     "${cpu:0:34} x$cores"
++  ui_kv "RAM"     "${mem:-n/a}"
++  ui_kv "Uptime"  "${up:-n/a}"
++  ui_kv "GRE mod" "$gre"
++}
++
 +ui_prompt() { printf '\n  %sSelect%s %s>%s ' "$B" "$N" "$C" "$N"; read -r o; }
 +ui_pause()  { echo; read -rp "  Press Enter to continue..." _; }
 +ui_clear()  { [ -t 1 ] && clear; return 0; }
@@ -500,7 +529,7 @@ index 76f244c..a4c3651 100644
 +  local o
 +  while true; do
 +    ui_clear
-+    ui_banner "MANAGE TUNNELS" "status and control of every tunnel"
++    ui_banner "MANAGE TUNNELS  v$VERSION" "status and control of every tunnel"
 +    list_tunnels_status
 +    ui_section "Control"
 +    ui_item 1 "Start tunnel"
@@ -551,8 +580,9 @@ index 76f244c..a4c3651 100644
 -    echo "  0) Exit"
 -    read -rp "Select: " o
 +    ui_clear
-+    ui_banner "GRE6 TUNNEL MANAGER" "GRE over IPv4  |  IPv6 inside the tunnel"
++    ui_banner "GRE6 TUNNEL MANAGER  v$VERSION" "GRE over IPv4  |  IPv6 inside the tunnel"
 +    ui_summary
++    ui_server_info
 +    ui_section "Setup"
 +    ui_item 1 "Setup IRAN server"    "(creates a hash code)"
 +    ui_item 2 "Setup KHAREJ server"  "(paste the hash code)"
@@ -571,7 +601,7 @@ index 76f244c..a4c3651 100644
      case "$o" in
        1) setup_iran ;;
        2) setup_foreign ;;
-@@ -420,9 +774,12 @@ menu() {
+@@ -420,9 +797,12 @@ menu() {
        6) restart_tunnel ;;
        7) remove_tunnel ;;
        8) install_deps force ;;
@@ -585,12 +615,13 @@ index 76f244c..a4c3651 100644
    done
  }
  
-@@ -435,5 +792,8 @@ case "${1:-}" in
+@@ -435,5 +815,9 @@ case "${1:-}" in
    up)    tunnel_up "${2:?name}" ;;
    down)  tunnel_down "${2:?name}" ;;
    watch) tunnel_watch "${2:?name}" ;;
 +  mtu)   mtu_cli "${2:?name}" "${3:-}" ;;
 +  list)  list_tunnels_status ;;
++  version|-v|--version) echo "gre6 $VERSION" ;;
 +  manage) manage_menu ;;
    *)     install_deps; menu ;;
  esac
