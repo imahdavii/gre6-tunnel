@@ -146,6 +146,7 @@ valid_name()  { [[ "$1" =~ ^[a-zA-Z][a-zA-Z0-9_-]{0,14}$ ]]; }
 valid_extra() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -le 50 ]; }
 MTU_MIN=1280   # IPv6 minimum link MTU
 MTU_MAX=1476   # 1500 - 24 bytes (20 outer IPv4 + 4 GRE)
+MTU_DEFAULT=1462
 valid_mtu()   { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge "$MTU_MIN" ] && [ "$1" -le "$MTU_MAX" ]; }
 
 # 140.233.177.59 -> 2002:8ce9:b13b   (prefix; "::N" is appended by the caller)
@@ -386,15 +387,40 @@ apply_mtu() { # name mtu
   warn "Run the MTU test (option 9) on the other server too, so both sides match."
 }
 
-mtu_test() {
-  pick_tunnel || return
-  load_conf "$SEL" || return
+# second opinion through the live tunnel itself (needs both sides up)
+verify_live() { # after load_conf and probe_mtu
+  [ "$PROBE_METHOD" = "underlay" ] || return 0
+  [ "$(tunnel_state "$NAME")" = up ] || return 0
+  ping -6 -c2 -W2 "$RIP6" >/dev/null 2>&1 || { warn "Peer not reachable through the tunnel yet; skipping live check."; return 0; }
+  local cur n
+  cur=$(cat "/sys/class/net/$NAME/mtu" 2>/dev/null)
+  info "Live check through the tunnel at MTU $PROBE_MTU..."
+  ip link set "$NAME" mtu "$PROBE_MTU"
+  n=$(ping_rcv 6 "$RIP6" "$((PROBE_MTU-48))" 10 0.2)
+  [ -n "$cur" ] && ip link set "$NAME" mtu "$cur"
+  if [ "${n:-0}" -ge 9 ]; then
+    ok "Confirmed through the tunnel: ${n}/10 replies."
+  else
+    warn "Only ${n:-0}/10 replies through the tunnel at MTU $PROBE_MTU."
+    warn "The other server may have a lower MTU (apply it there too and test again), or GRE is treated differently from ping on this path."
+  fi
+}
+
+mtu_run() { # name  (test, live-check, offer to apply)
+  load_conf "$1" || return 1
   echo; info "Tunnel $NAME | current MTU: $MTU"
-  probe_mtu "$LOCAL4" "$REMOTE4" "$NAME" || return
+  probe_mtu "$LOCAL4" "$REMOTE4" "$NAME" || return 1
   echo; ok "Best MTU: ${G}$PROBE_MTU${N}  (method: $PROBE_METHOD)"
-  if [ "$PROBE_MTU" = "$MTU" ]; then ok "Already using the best MTU."; return; fi
+  verify_live
+  if [ "$PROBE_MTU" = "$MTU" ]; then ok "Already using the best MTU."; return 0; fi
+  local y
   read -rp "Apply MTU $PROBE_MTU to tunnel $NAME now? [Y/n]: " y
   [[ "$y" =~ ^[Nn]$ ]] || apply_mtu "$NAME" "$PROBE_MTU"
+}
+
+mtu_test() {
+  pick_tunnel || return
+  mtu_run "$SEL"
 }
 
 mtu_cli() { # gre6 mtu NAME [apply]   (non-interactive, e.g. for cron)
@@ -406,6 +432,14 @@ mtu_cli() { # gre6 mtu NAME [apply]   (non-interactive, e.g. for cron)
 }
 
 # ---------------------------------------------------------- menu actions
+rand_name() { # a fresh, unused tunnel name like gre6k3x9
+  local n
+  while :; do
+    n="gre6$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom 2>/dev/null | head -c4)"
+    [ ${#n} -eq 8 ] && [ ! -f "$CONF_DIR/$n.conf" ] && { printf '%s' "$n"; return; }
+  done
+}
+
 ask() { # prompt default -> REPLY
   local d="${2:-}" a
   if [ -n "$d" ]; then read -rp "$1 [$d]: " a; REPLY="${a:-$d}"; else read -rp "$1: " a; REPLY="$a"; fi
@@ -419,7 +453,7 @@ show_addrs() { # after load_conf
 setup_iran() {
   echo; info "=== IRAN server setup ==="
   local name ir4 kh4 extra mtu w
-  ask "Tunnel name (letters/digits, max 15)" "gre6a"; name="$REPLY"
+  ask "Tunnel name (letters/digits, max 15)" "$(rand_name)"; name="$REPLY"
   valid_name "$name" || { err "Bad name."; return; }
   [ -f "$CONF_DIR/$name.conf" ] && { err "Tunnel $name already exists. Remove it first."; return; }
   ask "IRAN IPv4 address (this server)" "$(detect_v4)"; ir4="$REPLY"
@@ -429,12 +463,14 @@ setup_iran() {
   [ "$ir4" != "$kh4" ] || { err "The two IPv4 addresses must differ."; return; }
   ask "Number of additional IPv6 addresses" "1"; extra="$REPLY"
   valid_extra "$extra" || { err "Enter a number from 0 to 50."; return; }
-  ask "MTU (${MTU_MIN}-${MTU_MAX}, or 'auto' to test the best one)" "auto"; mtu="$REPLY"
+  info "The Kharej side is not configured yet, so 'auto' only ESTIMATES the MTU"
+  info "from a DF ping to its public IP. Run the real test (option 9) once both sides are up."
+  ask "MTU (${MTU_MIN}-${MTU_MAX}, or 'auto' for a quick estimate)" "$MTU_DEFAULT"; mtu="$REPLY"
   if [ "$mtu" = "auto" ]; then
     if probe_mtu "$ir4" "$kh4"; then
-      mtu="$PROBE_MTU"; ok "Auto-selected MTU: $mtu"
+      mtu="$PROBE_MTU"; ok "Estimated MTU: $mtu"
     else
-      mtu=1400; warn "Auto test not possible, using the default MTU $mtu (run option 9 later)."
+      mtu=$MTU_DEFAULT; warn "Estimate not possible, using the default MTU $mtu (run option 9 later)."
     fi
   fi
   valid_mtu "$mtu" || { err "Bad MTU."; return; }
@@ -477,7 +513,10 @@ setup_foreign() {
   echo; info "Ping $RIP6 ..."
   if ping -6 -c3 -W2 "$RIP6"; then ok "Tunnel is working."
   else warn "No reply yet. Make sure the Iran side is up and GRE (protocol 47) is allowed by both firewalls."; fi
-  info "Tip: option 9 tests this link and applies the best MTU."
+  echo
+  info "Both sides exist now, so the MTU can be tested for real."
+  read -rp "Run the MTU test on the live tunnel now? [Y/n]: " w
+  [[ "$w" =~ ^[Nn]$ ]] || mtu_run "$DEC_NAME"
 }
 
 show_code() {
