@@ -10,7 +10,7 @@
 set -u
 
 APP="gre6"
-VERSION="2.0.0"
+VERSION="2.1.0"
 # Raw URL of this script on GitHub (used when started via a link)
 SCRIPT_URL="https://raw.githubusercontent.com/imahdavii/gre6-tunnel/main/gre6.sh"
 CONF_DIR="${GRE6_CONF_DIR:-/etc/gre6tunnel}"
@@ -150,6 +150,8 @@ MTU_MAX=1476   # 1500 - 24 bytes (20 outer IPv4 + 4 GRE)
 MTU_DEFAULT=1462
 valid_mtu()   { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge "$MTU_MIN" ] && [ "$1" -le "$MTU_MAX" ]; }
 
+valid_sla()   { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
+
 # 140.233.177.59 -> 2002:8ce9:b13b   (prefix; "::N" is appended by the caller)
 hex6() {
   local a b c d
@@ -185,15 +187,45 @@ pick_tunnel() {
 load_conf() {
   local f="$CONF_DIR/$1.conf"
   [ -f "$f" ] || { err "Config $1 not found."; return 1; }
+  KEY=""; SLA=0      # defaults for configs written by older versions
   # shellcheck disable=SC1090
   . "$f"
 }
 
-make_conf() { # role name iran4 foreign4 extra mtu
-  local role=$1 name=$2 ir4=$3 kh4=$4 extra=$5 mtu=$6
-  local l4 r4 lp rp
+# ---- several tunnels between the same two servers ------------------------
+# The kernel refuses two GRE tunnels with the same local/remote/key, and the
+# inner IPv6 prefix is derived from the IPv4s. So every extra tunnel between
+# the same pair gets its own SLA id (the 6to4 "subnet" field:
+# 2002:AABB:CCDD:<SLA>::/64) and the same number as GRE key. The first tunnel
+# keeps SLA 0 / no key, so it stays compatible with older versions.
+sla_in_use() { # iran4 foreign4 sla
+  local t
+  for t in $(list_tunnels); do
+    ( load_conf "$t" >/dev/null 2>&1 \
+      && [ "$IRAN4" = "$1" ] && [ "$FOREIGN4" = "$2" ] && [ "$SLA" = "$3" ] ) && return 0
+  done
+  return 1
+}
+next_sla() { local n=0; while sla_in_use "$1" "$2" "$n"; do n=$((n+1)); done; echo "$n"; }
+
+# does another tunnel (not $1) also use this GRE remote? (shared firewall rule)
+remote_used_by_other() { # name remote4
+  local t
+  for t in $(list_tunnels); do
+    [ "$t" = "$1" ] && continue
+    ( load_conf "$t" >/dev/null 2>&1 && [ "$REMOTE4" = "$2" ] ) && return 0
+  done
+  return 1
+}
+
+make_conf() { # role name iran4 foreign4 extra mtu [sla]
+  local role=$1 name=$2 ir4=$3 kh4=$4 extra=$5 mtu=$6 sla=${7:-0}
+  local l4 r4 lp rp key=""
   if [ "$role" = "iran" ]; then l4=$ir4; r4=$kh4; else l4=$kh4; r4=$ir4; fi
   lp="$(hex6 "$l4")"; rp="$(hex6 "$r4")"
+  if [ "$sla" -gt 0 ]; then
+    lp="$lp:$(printf '%x' "$sla")"; rp="$rp:$(printf '%x' "$sla")"; key=$sla
+  fi
   mkdir -p "$CONF_DIR"; chmod 700 "$CONF_DIR"
   cat > "$CONF_DIR/$name.conf" <<EOF
 NAME="$name"
@@ -202,6 +234,8 @@ IRAN4="$ir4"
 FOREIGN4="$kh4"
 EXTRA="$extra"
 MTU="$mtu"
+SLA="$sla"
+KEY="$key"
 LOCAL4="$l4"
 REMOTE4="$r4"
 LPFX="$lp"
@@ -213,14 +247,17 @@ EOF
 }
 
 # ---------------------------------------------------------- hash code
-# payload:  v2;name;iran4;foreign4;extra;mtu   + ";" + first 8 hex of sha256
-encode_code() { # name iran4 foreign4 extra mtu
-  local p="v2;$1;$2;$3;$4;$5" sum
+# payload:  v2;name;iran4;foreign4;extra;mtu          (first tunnel of a server pair)
+#           v3;name;iran4;foreign4;extra;mtu;sla      (extra tunnels, sla >= 1)
+#           + ";" + first 8 hex of sha256
+encode_code() { # name iran4 foreign4 extra mtu [sla]
+  local sla=${6:-0} p sum
+  if [ "$sla" -gt 0 ]; then p="v3;$1;$2;$3;$4;$5;$sla"; else p="v2;$1;$2;$3;$4;$5"; fi
   sum=$(printf '%s' "$p" | sha256sum | cut -c1-8)
   printf '%s;%s' "$p" "$sum" | base64 -w0 | tr '+/' '-_' | tr -d '=' | sed 's/^/GRE6-/'
 }
 
-DEC_NAME=""; DEC_IR4=""; DEC_KH4=""; DEC_EXTRA=""; DEC_MTU=""
+DEC_NAME=""; DEC_IR4=""; DEC_KH4=""; DEC_EXTRA=""; DEC_MTU=""; DEC_SLA=0
 decode_code() {
   local c="${1#GRE6-}" raw p sum ver
   c=$(printf '%s' "$c" | tr -d ' \r\n' | tr '_-' '/+')
@@ -228,8 +265,13 @@ decode_code() {
   raw=$(printf '%s' "$c" | base64 -d 2>/dev/null) || return 1
   sum="${raw##*;}"; p="${raw%;*}"
   [ "$(printf '%s' "$p" | sha256sum | cut -c1-8)" = "$sum" ] || return 1
-  IFS=';' read -r ver DEC_NAME DEC_IR4 DEC_KH4 DEC_EXTRA DEC_MTU <<< "$p"
-  [ "$ver" = "v2" ] || return 1
+  DEC_SLA=0
+  IFS=';' read -r ver DEC_NAME DEC_IR4 DEC_KH4 DEC_EXTRA DEC_MTU DEC_SLA <<< "$p"
+  case "$ver" in
+    v2) DEC_SLA=0 ;;
+    v3) valid_sla "$DEC_SLA" || return 1 ;;
+    *)  return 1 ;;
+  esac
   valid_name "$DEC_NAME" && valid_v4 "$DEC_IR4" && valid_v4 "$DEC_KH4" \
     && valid_extra "$DEC_EXTRA" && valid_mtu "$DEC_MTU"
 }
@@ -239,7 +281,8 @@ tunnel_down() {
   load_conf "$1" || return 1
   ip link set "$NAME" down 2>/dev/null
   ip tunnel del "$NAME" 2>/dev/null
-  iptables -D INPUT -p gre -s "$REMOTE4" -j ACCEPT 2>/dev/null
+  remote_used_by_other "$NAME" "$REMOTE4" \
+    || iptables -D INPUT -p gre -s "$REMOTE4" -j ACCEPT 2>/dev/null
   ip6tables -D INPUT -i "$NAME" -j ACCEPT 2>/dev/null
   local d
   for d in -o -i; do
@@ -251,13 +294,15 @@ tunnel_down() {
 
 tunnel_up() {
   load_conf "$1" || return 1
-  local i d
+  local i d keyopt=()
+  [ -n "${KEY:-}" ] && keyopt=(key "$KEY")
   modprobe ip_gre 2>/dev/null || true
   if ip link show "$NAME" >/dev/null 2>&1; then
     ip link set "$NAME" down 2>/dev/null; ip tunnel del "$NAME" 2>/dev/null
   fi
-  if ! ip tunnel add "$NAME" mode gre local "$LOCAL4" remote "$REMOTE4" ttl 255; then
-    err "Failed to create the GRE tunnel (is $LOCAL4 an address of this server? is ip_gre available?)."
+  if ! ip tunnel add "$NAME" mode gre local "$LOCAL4" remote "$REMOTE4" ttl 255 ${keyopt[@]+"${keyopt[@]}"}; then
+    err "Failed to create the GRE tunnel."
+    err "Check: is $LOCAL4 an address of this server? is ip_gre available? is another tunnel already using the same two IPs without a key?"
     return 1
   fi
   ip link set "$NAME" mtu "$MTU" || warn "Could not set MTU $MTU on $NAME."
@@ -453,7 +498,7 @@ show_addrs() { # after load_conf
 
 setup_iran() {
   echo; info "=== IRAN server setup ==="
-  local name ir4 kh4 extra mtu w
+  local name ir4 kh4 extra mtu w sla
   ask "Tunnel name (letters/digits, max 15)" "$(rand_name)"; name="$REPLY"
   valid_name "$name" || { err "Bad name."; return; }
   [ -f "$CONF_DIR/$name.conf" ] && { err "Tunnel $name already exists. Remove it first."; return; }
@@ -462,6 +507,11 @@ setup_iran() {
   ask "KHAREJ IPv4 address" ""; kh4="$REPLY"
   valid_v4 "$kh4" || { err "Invalid IPv4."; return; }
   [ "$ir4" != "$kh4" ] || { err "The two IPv4 addresses must differ."; return; }
+  sla="$(next_sla "$ir4" "$kh4")"
+  if [ "$sla" -gt 0 ]; then
+    info "A tunnel between these two servers already exists: this one gets its own"
+    info "GRE key and IPv6 subnet (id $sla), so both can run side by side."
+  fi
   ask "Number of additional IPv6 addresses" "1"; extra="$REPLY"
   valid_extra "$extra" || { err "Enter a number from 0 to 50."; return; }
   info "The Kharej side is not configured yet, so 'auto' only ESTIMATES the MTU"
@@ -476,9 +526,9 @@ setup_iran() {
   fi
   valid_mtu "$mtu" || { err "Bad MTU."; return; }
 
-  make_conf iran "$name" "$ir4" "$kh4" "$extra" "$mtu"
+  make_conf iran "$name" "$ir4" "$kh4" "$extra" "$mtu" "$sla"
   self_install || { rm -f "$CONF_DIR/$name.conf"; return; }
-  tunnel_up "$name" || return
+  tunnel_up "$name" || { rm -f "$CONF_DIR/$name.conf"; return; }
   enable_service "$name"
   read -rp "Enable ping keepalive / auto-restart (recommended)? [Y/n]: " w
   [[ "$w" =~ ^[Nn]$ ]] || { enable_watch "$name"; ok "Keepalive enabled."; }
@@ -488,7 +538,8 @@ setup_iran() {
   echo
   echo -e "${Y}Copy this HASH CODE and use option 2 on the KHAREJ server:${N}"
   echo
-  encode_code "$name" "$ir4" "$kh4" "$extra" "$mtu"; echo; echo
+  encode_code "$name" "$ir4" "$kh4" "$extra" "$mtu" "$sla"; echo; echo
+  [ "$sla" -gt 0 ] && warn "This code needs the new gre6 version (v$VERSION or later) on the Kharej server too."
 }
 
 setup_foreign() {
@@ -496,15 +547,18 @@ setup_foreign() {
   read -rp "Paste hash code: " code
   if ! decode_code "$code"; then err "Invalid or corrupted hash code."; return; fi
   [ -f "$CONF_DIR/$DEC_NAME.conf" ] && { err "Tunnel $DEC_NAME already exists here. Remove it first."; return; }
-  info "Tunnel: $DEC_NAME | Iran: $DEC_IR4 | Kharej: $DEC_KH4 | extra IPv6: $DEC_EXTRA | MTU: $DEC_MTU"
+  if sla_in_use "$DEC_IR4" "$DEC_KH4" "$DEC_SLA"; then
+    err "A tunnel for this server pair with the same subnet id already exists here. Remove it first."; return
+  fi
+  info "Tunnel: $DEC_NAME | Iran: $DEC_IR4 | Kharej: $DEC_KH4 | extra IPv6: $DEC_EXTRA | MTU: $DEC_MTU$([ "$DEC_SLA" -gt 0 ] && echo " | subnet/key: $DEC_SLA")"
   local mine w y; mine="$(detect_v4)"
   if [ -n "$mine" ] && [ "$mine" != "$DEC_KH4" ]; then
     warn "This server's IPv4 ($mine) differs from the Kharej IPv4 in the code ($DEC_KH4)."
     read -rp "Continue anyway? [y/N]: " y; [[ "$y" =~ ^[Yy]$ ]] || return
   fi
-  make_conf foreign "$DEC_NAME" "$DEC_IR4" "$DEC_KH4" "$DEC_EXTRA" "$DEC_MTU"
+  make_conf foreign "$DEC_NAME" "$DEC_IR4" "$DEC_KH4" "$DEC_EXTRA" "$DEC_MTU" "$DEC_SLA"
   self_install || { rm -f "$CONF_DIR/$DEC_NAME.conf"; return; }
-  tunnel_up "$DEC_NAME" || return
+  tunnel_up "$DEC_NAME" || { rm -f "$CONF_DIR/$DEC_NAME.conf"; return; }
   enable_service "$DEC_NAME"
   read -rp "Enable ping keepalive / auto-restart (recommended)? [Y/n]: " w
   [[ "$w" =~ ^[Nn]$ ]] || { enable_watch "$DEC_NAME"; ok "Keepalive enabled."; }
@@ -524,7 +578,7 @@ show_code() {
   pick_tunnel || return
   load_conf "$SEL" || return
   echo; echo -e "${Y}Hash code for $SEL:${N}"
-  encode_code "$NAME" "$IRAN4" "$FOREIGN4" "$EXTRA" "$MTU"; echo; echo
+  encode_code "$NAME" "$IRAN4" "$FOREIGN4" "$EXTRA" "$MTU" "$SLA"; echo; echo
 }
 
 show_status() {
@@ -533,7 +587,7 @@ show_status() {
   echo
   ip -d addr show "$NAME" 2>/dev/null || warn "Interface $NAME not present."
   echo
-  info "Role: $ROLE | local IPv4: $LOCAL4 | remote IPv4: $REMOTE4 | MTU: $MTU"
+  info "Role: $ROLE | local IPv4: $LOCAL4 | remote IPv4: $REMOTE4 | MTU: $MTU$([ "${SLA:-0}" -gt 0 ] && echo " | subnet/key: $SLA")"
   show_addrs
   echo; info "Ping $RIP6 ..."
   ping -6 -c4 -W2 "$RIP6" && ok "Tunnel is working." || err "No reply from the other side."
